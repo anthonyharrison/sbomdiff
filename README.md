@@ -102,7 +102,7 @@ default is to report to the console but can be stored in a file (specified using
 
 The following design decisions have been made in processing the SBOM files:
 
-1. The comparison only considers package names, package versions, licenses and checksums. Other differences are not detected.
+1. The comparison only considers package names, package versions, licenses and checksums. Other differences are not detected. When a package has a Package URL (purl), its type, namespace and name are used as the package identity, excluding version and qualifiers; this distinguishes namespaced packages such as `@types/react` or Maven group IDs. If only one SBOM provides a purl for a package, the comparison falls back to the package name only when that fallback is unambiguous.
 
 2. It is assumed that the SBOM is valid and contains syntactically valid data. Invalid files will be silently ignored.
 

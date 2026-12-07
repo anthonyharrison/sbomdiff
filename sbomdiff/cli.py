@@ -11,28 +11,117 @@ from collections import ChainMap
 from lib4sbom.data.package import SBOMPackage
 from lib4sbom.output import SBOMOutput
 from lib4sbom.parser import SBOMParser
+from packageurl import PackageURL
 
 from sbomdiff.version import VERSION
+
+
+def package_identity(name, purl):
+    """Return a stable package identity, preferring the PURL namespace."""
+    if purl is not None:
+        try:
+            parsed_purl = PackageURL.from_string(purl)
+            return (
+                "purl",
+                parsed_purl.type.lower(),
+                parsed_purl.namespace or "",
+                parsed_purl.name,
+            )
+        except ValueError:
+            pass
+    return ("name", name)
+
+
+def package_key_name(package_key):
+    """Return the human-readable package name encoded in a package key."""
+    identity, _ = package_key
+    if not isinstance(identity, tuple):
+        return identity
+    if identity[0] == "purl":
+        namespace = identity[2]
+        name = identity[3]
+        return f"{namespace}/{name}" if namespace else name
+    return identity[1]
+
+
+def package_fallback_key(package_key):
+    """Return the name-only key used when one SBOM does not provide a PURL."""
+    identity, path = package_key
+    if isinstance(identity, tuple) and identity[0] == "purl":
+        return (("name", identity[3]), path)
+    return package_key
+
+
+def has_purl_identity(package_key):
+    identity, _ = package_key
+    return isinstance(identity, tuple) and identity[0] == "purl"
+
+
+def fallback_key_counts(packages):
+    counts = {}
+    for key in packages:
+        fallback_key = package_fallback_key(key)
+        counts[fallback_key] = counts.get(fallback_key, 0) + 1
+    return counts
+
+
+def find_package_match(
+    package_key, packages, matched_keys, source_fallback_counts, target_fallback_counts
+):
+    """Find an exact or globally unambiguous name-only match for a package key."""
+    if package_key in packages and package_key not in matched_keys:
+        return package_key
+    fallback_key = package_fallback_key(package_key)
+    if source_fallback_counts.get(fallback_key, 0) != 1:
+        return None
+    if target_fallback_counts.get(fallback_key, 0) != 1:
+        return None
+    matches = [
+        key
+        for key in packages
+        if key not in matched_keys
+        and package_fallback_key(key) == fallback_key
+        and not (has_purl_identity(package_key) and has_purl_identity(key))
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
 
 
 def format_package_display(package_key):
     """Format package key for display.
 
-    Package keys are tuples of (name, path). When path is present,
+    Package keys are tuples of (identity, path). When path is present,
     show the binary name in parentheses for context.
-
-    Args:
-        package_key: Tuple of (name, path)
-
-    Returns:
-        Formatted string like "name" or "name (binary)"
     """
-    name, path = package_key
+    name = package_key_name(package_key)
+    _, path = package_key
     if path:
         # Extract filename from path
         binary = path.rsplit("/", 1)[-1]
         return f"{name} ({binary})"
     return name
+
+
+def package_path(thepackage):
+    """Extract Syft path properties from current and older lib4sbom shapes."""
+    properties = thepackage.get_value("properties") or []
+    for prop in properties:
+        prop_name = prop.get("name", "").lower()
+        if ("location" in prop_name and "path" in prop_name) or prop_name.endswith(
+            ":path"
+        ):
+            return prop.get("value", "")
+
+    for prop in thepackage.get_value("property") or []:
+        if not isinstance(prop, (list, tuple)) or len(prop) < 2:
+            continue
+        prop_name = str(prop[0]).lower()
+        if ("location" in prop_name and "path" in prop_name) or prop_name.endswith(
+            ":path"
+        ):
+            return prop[1]
+    return ""
 
 
 def process_packages(package_list):
@@ -43,25 +132,13 @@ def process_packages(package_list):
         thepackage.copy_package(package)
         name = thepackage.get_name()
         version = thepackage.get_value("version")
-        name = thepackage.get_name()
         license = thepackage.get_value("licenseconcluded")
         if license is None:
             license = "UNKNOWN"
         checksums = thepackage.get_value("checksum")
-        properties = thepackage.get_value("properties")
-        # Special handling for Syft SBOMs
-        path = ""
-        properties = thepackage.get_value("properties")
-        if properties is not None:
-            for prop in properties:
-                prop_name = prop.get("name", "").lower()
-                # Look for properties with location/path semantics
-                if (
-                    "location" in prop_name and "path" in prop_name
-                ) or prop_name.endswith(":path"):
-                    path = prop.get("value", "")
-                    break
-        package_key = (name, path) if path else (name, "")
+        path = package_path(thepackage)
+        identity = package_identity(name, thepackage.get_purl())
+        package_key = (identity, path)
         if package_key not in packages and version is not None:
             packages[package_key] = [version, license, checksums]
     return packages
@@ -205,14 +282,26 @@ def main(argv=None):
     if args["format"] != "text":
         diff_doc = []
 
+    matched_packages2 = set()
+    fallback_counts1 = fallback_key_counts(packages1)
+    fallback_counts2 = fallback_key_counts(packages2)
     for package_key in packages1:
         package_info = dict()
         package_display = format_package_display(package_key)
-        package_name, package_path = package_key
-        if package_key in packages2:
+        package_name = package_key_name(package_key)
+        _, package_path = package_key
+        package2_key = find_package_match(
+            package_key,
+            packages2,
+            matched_packages2,
+            fallback_counts1,
+            fallback_counts2,
+        )
+        if package2_key is not None:
+            matched_packages2.add(package2_key)
             # Compare values for common package
             version1, license1, checksums1 = packages1[package_key]
-            version2, license2, checksums2 = packages2[package_key]
+            version2, license2, checksums2 = packages2[package2_key]
             version1 = version1.upper()
             version2 = version2.upper()
             package_info["package"] = package_name
@@ -297,9 +386,10 @@ def main(argv=None):
             diff_doc.append(package_info)
     # Check for any new packages
     for package_key in packages2:
-        if package_key not in packages1:
+        if package_key not in matched_packages2:
             package_display = format_package_display(package_key)
-            package_name, package_path = package_key
+            package_name = package_key_name(package_key)
+            _, package_path = package_key
             version2, license2, _ = packages2[package_key]
             version2 = version2.upper()
             if len(version2) == 0:
