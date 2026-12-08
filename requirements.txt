@@ -1,3 +1,4 @@
 defusedxml
 pyyaml>=5.4
 lib4sbom >= 0.10.0
+packageurl-python

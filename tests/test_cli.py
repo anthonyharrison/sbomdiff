@@ -5,7 +5,30 @@ import shutil
 
 import pytest
 
-from sbomdiff.cli import format_package_display, main
+from sbomdiff.cli import (
+    format_package_display,
+    main,
+    package_key_name,
+    process_packages,
+)
+
+
+def write_cyclonedx_sbom(directory, filename, components):
+    filepath = directory / filename
+    sbom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.4",
+        "components": components,
+    }
+    filepath.write_text(json.dumps(sbom, indent=2))
+    return str(filepath)
+
+
+def library_component(name, version, purl=None):
+    component = {"type": "library", "name": name, "version": version}
+    if purl is not None:
+        component["purl"] = purl
+    return component
 
 
 class TestFormatPackageDisplay:
@@ -227,3 +250,221 @@ class TestCLIWithDuplicatePackages:
         assert "Version changes:  2" in captured.out
         assert "(gcs)" in captured.out
         assert "(s3)" in captured.out
+
+
+class TestPurlPackageIdentity:
+    def test_process_packages_uses_purl_namespace_for_display(self):
+        packages = process_packages(
+            [
+                {
+                    "name": "react",
+                    "version": "18.3.28",
+                    "externalreference": [
+                        [
+                            "PACKAGE-MANAGER",
+                            "purl",
+                            "pkg:npm/%40types/react@18.3.28",
+                        ]
+                    ],
+                }
+            ]
+        )
+
+        key = next(iter(packages))
+        assert package_key_name(key) == "@types/react"
+
+    def test_purl_identity_excludes_version_and_qualifiers(self):
+        def key_for(purl):
+            packages = process_packages(
+                [
+                    {
+                        "name": "core",
+                        "version": "1.0.0",
+                        "externalreference": [["PACKAGE-MANAGER", "purl", purl]],
+                    }
+                ]
+            )
+            return next(iter(packages))
+
+        assert key_for(
+            "pkg:maven/androidx.core/core@1.0.0?type=jar"
+        ) == key_for("pkg:maven/androidx.core/core@2.0.0")
+
+    def test_distinct_maven_groups_are_not_version_changes(self, temp_dir, capsys):
+        old_file = write_cyclonedx_sbom(
+            temp_dir,
+            "old.json",
+            [
+                library_component(
+                    "core", "1.0.0", "pkg:maven/androidx.core/core@1.0.0"
+                )
+            ],
+        )
+        new_file = write_cyclonedx_sbom(
+            temp_dir,
+            "new.json",
+            [
+                library_component(
+                    "core", "9.9.9", "pkg:maven/androidx.arch.core/core@9.9.9"
+                )
+            ],
+        )
+
+        main(["sbomdiff", old_file, new_file])
+
+        captured = capsys.readouterr()
+        assert "[VERSION]" not in captured.out
+        assert "Removed packages: 1" in captured.out
+        assert "New packages:     1" in captured.out
+
+    def test_scoped_npm_package_changes_without_unscoped_match(self, temp_dir, capsys):
+        old_file = write_cyclonedx_sbom(
+            temp_dir,
+            "old.json",
+            [
+                library_component(
+                    "react", "18.3.28", "pkg:npm/%40types/react@18.3.28"
+                ),
+                library_component("react", "18.3.1", "pkg:npm/react@18.3.1"),
+            ],
+        )
+        new_file = write_cyclonedx_sbom(
+            temp_dir,
+            "new.json",
+            [
+                library_component(
+                    "react", "18.3.29", "pkg:npm/%40types/react@18.3.29"
+                ),
+                library_component("react", "18.3.1", "pkg:npm/react@18.3.1"),
+            ],
+        )
+
+        main(["sbomdiff", old_file, new_file])
+
+        captured = capsys.readouterr()
+        assert "[VERSION] @types/react" in captured.out
+        assert "Version changes:  1" in captured.out
+
+    def test_same_purl_matches_even_when_component_names_differ(
+        self, temp_dir, capsys
+    ):
+        purl = "pkg:npm/%40types/react@18.3.1"
+        old_file = write_cyclonedx_sbom(
+            temp_dir,
+            "old.json",
+            [library_component("react", "18.3.1", purl)],
+        )
+        new_file = write_cyclonedx_sbom(
+            temp_dir,
+            "new.json",
+            [library_component("@types/react", "18.3.1", purl)],
+        )
+
+        result = main(["sbomdiff", old_file, new_file])
+
+        captured = capsys.readouterr()
+        assert "Removed packages: 0" in captured.out
+        assert "New packages:     0" in captured.out
+        assert result == 0
+
+    def test_unique_name_fallback_when_only_one_sbom_has_purl(self, temp_dir, capsys):
+        old_file = write_cyclonedx_sbom(
+            temp_dir,
+            "old.json",
+            [library_component("react", "18.3.1", "pkg:npm/%40types/react@18.3.1")],
+        )
+        new_file = write_cyclonedx_sbom(
+            temp_dir,
+            "new.json",
+            [library_component("react", "18.3.1")],
+        )
+
+        result = main(["sbomdiff", old_file, new_file])
+
+        captured = capsys.readouterr()
+        assert "Version changes:  0" in captured.out
+        assert "Removed packages: 0" in captured.out
+        assert "New packages:     0" in captured.out
+        assert result == 0
+
+    def test_name_fallback_uses_component_name_not_purl_artifact(
+        self, temp_dir, capsys
+    ):
+        old_file = write_cyclonedx_sbom(
+            temp_dir,
+            "old.json",
+            [
+                library_component(
+                    "androidx.core:core",
+                    "1.0.0",
+                    "pkg:maven/androidx.core/core@1.0.0",
+                )
+            ],
+        )
+        new_file = write_cyclonedx_sbom(
+            temp_dir,
+            "new.json",
+            [library_component("androidx.core:core", "1.0.0")],
+        )
+
+        result = main(["sbomdiff", old_file, new_file])
+
+        captured = capsys.readouterr()
+        assert "Removed packages: 0" in captured.out
+        assert "New packages:     0" in captured.out
+        assert result == 0
+
+    def test_ambiguous_name_fallback_does_not_invent_version_change(
+        self, temp_dir, capsys
+    ):
+        old_file = write_cyclonedx_sbom(
+            temp_dir,
+            "old.json",
+            [
+                library_component("react", "1.0.0", "pkg:npm/%40types/react@1.0.0"),
+                library_component(
+                    "react", "2.0.0", "pkg:npm/%40floating-ui/react@2.0.0"
+                ),
+            ],
+        )
+        new_file = write_cyclonedx_sbom(
+            temp_dir,
+            "new.json",
+            [library_component("react", "2.0.0")],
+        )
+
+        main(["sbomdiff", old_file, new_file])
+
+        captured = capsys.readouterr()
+        assert "[VERSION]" not in captured.out
+
+    def test_exact_matches_are_removed_before_fallback_ambiguity_check(
+        self, temp_dir, capsys
+    ):
+        old_file = write_cyclonedx_sbom(
+            temp_dir,
+            "old.json",
+            [
+                library_component("react", "1.0.0", "pkg:npm/%40types/react@1.0.0"),
+                library_component(
+                    "react", "2.0.0", "pkg:npm/%40floating-ui/react@2.0.0"
+                ),
+            ],
+        )
+        new_file = write_cyclonedx_sbom(
+            temp_dir,
+            "new.json",
+            [
+                library_component(
+                    "react", "2.0.0", "pkg:npm/%40floating-ui/react@2.0.0"
+                ),
+                library_component("react", "1.0.0"),
+            ],
+        )
+
+        result = main(["sbomdiff", old_file, new_file])
+
+        captured = capsys.readouterr()
+        assert "Removed packages: 0" in captured.out
+        assert "New packages:     0" in captured.out
+        assert result == 0
