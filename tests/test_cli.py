@@ -437,3 +437,34 @@ class TestPurlPackageIdentity:
 
         captured = capsys.readouterr()
         assert "[VERSION]" not in captured.out
+
+    def test_exact_matches_are_removed_before_fallback_ambiguity_check(
+        self, temp_dir, capsys
+    ):
+        old_file = write_cyclonedx_sbom(
+            temp_dir,
+            "old.json",
+            [
+                library_component("react", "1.0.0", "pkg:npm/%40types/react@1.0.0"),
+                library_component(
+                    "react", "2.0.0", "pkg:npm/%40floating-ui/react@2.0.0"
+                ),
+            ],
+        )
+        new_file = write_cyclonedx_sbom(
+            temp_dir,
+            "new.json",
+            [
+                library_component(
+                    "react", "2.0.0", "pkg:npm/%40floating-ui/react@2.0.0"
+                ),
+                library_component("react", "1.0.0"),
+            ],
+        )
+
+        result = main(["sbomdiff", old_file, new_file])
+
+        captured = capsys.readouterr()
+        assert "Removed packages: 0" in captured.out
+        assert "New packages:     0" in captured.out
+        assert result == 0

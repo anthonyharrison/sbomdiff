@@ -293,23 +293,38 @@ def main(argv=None):
     if args["format"] != "text":
         diff_doc = []
 
+    exact_matches = {}
     matched_packages2 = set()
-    fallback_counts1 = fallback_key_counts(packages1)
-    fallback_counts2 = fallback_key_counts(packages2)
+    for package_key in packages1:
+        if package_key in packages2:
+            exact_matches[package_key] = package_key
+            matched_packages2.add(package_key)
+
+    unmatched_packages1 = {
+        key: value for key, value in packages1.items() if key not in exact_matches
+    }
+    unmatched_packages2 = {
+        key: value for key, value in packages2.items() if key not in matched_packages2
+    }
+    fallback_counts1 = fallback_key_counts(unmatched_packages1)
+    fallback_counts2 = fallback_key_counts(unmatched_packages2)
     for package_key in packages1:
         package_info = dict()
         package_display = format_package_display(package_key)
         package_name = package_key_name(package_key)
         _, package_path = package_key
         source_package_info = packages1[package_key]
-        package2_key = find_package_match(
-            package_key,
-            packages2,
-            matched_packages2,
-            fallback_counts1,
-            fallback_counts2,
-            source_package_name=package_info_name(source_package_info),
-        )
+        if package_key in exact_matches:
+            package2_key = exact_matches[package_key]
+        else:
+            package2_key = find_package_match(
+                package_key,
+                packages2,
+                matched_packages2,
+                fallback_counts1,
+                fallback_counts2,
+                source_package_name=package_info_name(source_package_info),
+            )
         if package2_key is not None:
             matched_packages2.add(package2_key)
             # Compare values for common package
