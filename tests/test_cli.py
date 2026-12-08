@@ -387,6 +387,33 @@ class TestPurlPackageIdentity:
         assert "New packages:     0" in captured.out
         assert result == 0
 
+    def test_name_fallback_uses_component_name_not_purl_artifact(
+        self, temp_dir, capsys
+    ):
+        old_file = write_cyclonedx_sbom(
+            temp_dir,
+            "old.json",
+            [
+                library_component(
+                    "androidx.core:core",
+                    "1.0.0",
+                    "pkg:maven/androidx.core/core@1.0.0",
+                )
+            ],
+        )
+        new_file = write_cyclonedx_sbom(
+            temp_dir,
+            "new.json",
+            [library_component("androidx.core:core", "1.0.0")],
+        )
+
+        result = main(["sbomdiff", old_file, new_file])
+
+        captured = capsys.readouterr()
+        assert "Removed packages: 0" in captured.out
+        assert "New packages:     0" in captured.out
+        assert result == 0
+
     def test_ambiguous_name_fallback_does_not_invent_version_change(
         self, temp_dir, capsys
     ):
